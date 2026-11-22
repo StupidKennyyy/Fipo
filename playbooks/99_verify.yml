@@ -1,0 +1,146 @@
+---
+# 99_verify.yml – kontrollib playbookide 01–07 tulemusi (PASS / FAIL / SKIP hosti kaupa)
+# Ei muuda midagi. Lõpus ebaõnnestub, kui mõni kontroll on FAIL.
+# Käivitus: run-playbooks.sh 99     (varunduse kontroll eeldab, et 06 on täna jooksnud)
+
+- name: FIPO | Kontroll – hostid
+  hosts: all
+  gather_facts: true
+  vars:
+    now_epoch: "{{ '%s' | strftime }}"
+  tasks:
+    - name: 01 – agendid
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/usr/local/bin/fipo-inventory.py, /etc/fipo/agent-mode]
+      register: c01
+
+    - name: 01 – agendirežiim
+      ansible.builtin.command: cat /etc/fipo/agent-mode
+      register: mode
+      changed_when: false
+      failed_when: false
+
+    - name: 01 – osqueryd protsess
+      ansible.builtin.command: pgrep -x osqueryd
+      register: osq
+      changed_when: false
+      failed_when: false
+
+    - name: 03 – profiili kasutaja
+      ansible.builtin.command: id {{ {'dev':'devuser','fin':'finuser','app':'appadmin','kiosk':'kioskuser'}[fipo_role] }}
+      register: c03
+      changed_when: false
+      failed_when: false
+      when: fipo_role is defined
+
+    - name: 04 – efektiivne sshd
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: sshd
+      changed_when: false
+      failed_when: false
+
+    - name: 05 – audit ja FIM baseline
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/var/lib/fipo/audit-latest.json, /var/lib/fipo/fim-baseline.json]
+      register: c05
+
+    - name: 05/07 – viimane audit
+      ansible.builtin.slurp:
+        src: /var/lib/fipo/audit-latest.json
+      register: audit_raw
+      failed_when: false
+
+    - name: Koosta kontrollitulemused
+      ansible.builtin.set_fact:
+        audit_d: "{{ (audit_raw.content | b64decode | from_json) if audit_raw.content is defined else {} }}"
+        sshd_t: "{{ sshd.stdout_lines | default([]) }}"
+    - name: Tulemused
+      ansible.builtin.set_fact:
+        checks:
+          - { id: "01 agendifailid", r: "{{ 'PASS' if (c01.results | rejectattr('stat.exists') | list | length) == 0 else 'FAIL' }}" }
+          - id: "01 osqueryd töötab"
+            r: "{{ 'SKIP' if (mode.stdout | default('')) != 'osquery' else ('PASS' if osq.rc == 0 else 'FAIL') }}"
+          - id: "03 profiili kasutaja"
+            r: "{{ 'SKIP' if fipo_role is not defined else ('PASS' if c03.rc == 0 else 'FAIL') }}"
+          - id: "04 root ei logi parooliga"
+            r: "{{ 'SKIP' if not sshd_t else ('PASS' if ('permitrootlogin yes' not in sshd_t) else 'FAIL') }}"
+          - id: "04 PasswordAuthentication no"
+            r: "{{ 'SKIP' if not sshd_t else ('PASS' if ('passwordauthentication no' in sshd_t) else 'FAIL') }}"
+          - id: "04 MaxAuthTries 3"
+            r: "{{ 'SKIP' if not sshd_t else ('PASS' if ('maxauthtries 3' in sshd_t) else 'FAIL') }}"
+          - id: "05 audit + FIM baseline olemas"
+            r: "{{ 'PASS' if (c05.results | rejectattr('stat.exists') | list | length) == 0 else 'FAIL' }}"
+          - id: "05 audit värske (< 24 h)"
+            r: "{{ 'PASS' if (c05.results[0].stat.exists and (now_epoch | int - c05.results[0].stat.mtime | int) < 86400) else 'FAIL' }}"
+          - id: "07 kriitilisi leide pole"
+            r: "{{ 'SKIP' if not audit_d else ('PASS' if (audit_d.summary.critical | default(0)) == 0 else 'FAIL') }}"
+    - name: "Kontrolli tulemused – {{ inventory_hostname }}"
+      ansible.builtin.debug:
+        msg: "{{ checks | map(attribute='r') | zip(checks | map(attribute='id')) | map('join', '  ') | list }}"
+
+- name: FIPO | Kontroll – kontroller (CMDB)
+  hosts: hq-controller
+  gather_facts: false
+  tasks:
+    - name: 02 – CMDB leht vastab pordil 8080
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/
+        return_content: true
+      register: cmdb
+      failed_when: false
+
+    - name: 02 – cmdb.json kehtiv
+      ansible.builtin.command: python3 -c "import json;d=json.load(open('/var/www/html/cmdb.json'));print(len(d['hosts']))"
+      register: cmdb_json
+      changed_when: false
+      failed_when: false
+
+    - name: 02 – tulemus
+      ansible.builtin.set_fact:
+        ctl_checks:
+          - { id: "02 CMDB HTTP 200 ja sisaldab FIPO", r: "{{ 'PASS' if (cmdb.status | default(0)) == 200 and 'FIPO CMDB' in (cmdb.content | default('')) else 'FAIL' }}" }
+          - { id: "02 cmdb.json kehtiv", r: "{{ 'PASS' if cmdb_json.rc == 0 else 'FAIL' }}" }
+
+- name: FIPO | Kontroll – varundus (backup-vault)
+  hosts: backup-vault
+  gather_facts: false
+  vars:
+    day: "{{ '%Y-%m-%d' | strftime }}"
+  tasks:
+    - name: 06 – SHA256SUMS kontroll tänase päeva koopiatele
+      ansible.builtin.command: sha256sum -c SHA256SUMS
+      args:
+        chdir: "/backups/{{ day }}"
+      register: sums
+      changed_when: false
+      failed_when: false
+
+    - name: 06 – tulemus
+      ansible.builtin.set_fact:
+        vault_checks:
+          - { id: "06 tänane varukoopia + terviklus (SHA256SUMS)", r: "{{ 'PASS' if sums.rc == 0 else 'FAIL' }}" }
+
+- name: FIPO | Kontroll – kokkuvõte
+  hosts: hq-controller
+  gather_facts: false
+  vars:
+    host_rows: >-
+      {{ groups['all'] | map('extract', hostvars) | selectattr('checks', 'defined') | list }}
+    all_checks: >-
+      {{ (host_rows | map(attribute='checks') | flatten)
+         + (ctl_checks | default([])) + (hostvars['backup-vault'].vault_checks | default([])) }}
+    fails: "{{ all_checks | selectattr('r', 'equalto', 'FAIL') | list }}"
+  tasks:
+    - name: Kokkuvõte
+      ansible.builtin.debug:
+        msg:
+          - "PASS: {{ all_checks | selectattr('r', 'equalto', 'PASS') | list | length }}  FAIL: {{ fails | length }}  SKIP: {{ all_checks | selectattr('r', 'equalto', 'SKIP') | list | length }}"
+          - "{% for h in host_rows %}{% for c in h.checks if c.r == 'FAIL' %}FAIL {{ h.inventory_hostname }}: {{ c.id }}{{ '\n' }}{% endfor %}{% endfor %}"
+
+    - name: Ebaõnnestu, kui mõni kontroll on FAIL
+      ansible.builtin.assert:
+        that: fails | length == 0
+        fail_msg: "{{ fails | length }} kontrolli ebaõnnestus – vaata ülal"
+        quiet: true

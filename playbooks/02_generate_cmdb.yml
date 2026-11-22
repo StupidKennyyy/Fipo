@@ -1,0 +1,90 @@
+---
+# 02_generate_cmdb.yml – HTML CMDB armatuurlaua genereerimine
+#
+# 1. play: kogub igalt hostilt inventuuri (fipo-inventory.py) + viimase auditi kokkuvõtte
+# 2. play: hq-controlleril renderdab /var/www/html/index.html ja cmdb.json (nginx, port 8080)
+#
+# Käivitus: run-playbooks.sh 02   ->   http://localhost:8080
+
+- name: CMDB | Andmete kogumine kõigilt hostidelt
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Veendu, et inventuuriagent on olemas
+      ansible.builtin.copy:
+        src: files/fipo-inventory.py
+        dest: /usr/local/bin/fipo-inventory.py
+        mode: "0755"
+
+    - name: Käivita inventuuriagent
+      ansible.builtin.command: python3 /usr/local/bin/fipo-inventory.py
+      register: inv_raw
+      changed_when: false
+
+    - name: Kontrolli viimast auditi tulemust
+      ansible.builtin.stat:
+        path: /var/lib/fipo/audit-latest.json
+      register: audit_stat
+
+    - name: Loe viimane audit
+      ansible.builtin.slurp:
+        src: /var/lib/fipo/audit-latest.json
+      register: audit_raw
+      when: audit_stat.stat.exists
+
+    - name: Loe agendirežiim
+      ansible.builtin.slurp:
+        src: /etc/fipo/agent-mode
+      register: mode_raw
+      failed_when: false
+
+    - name: Koosta CMDB rida
+      ansible.builtin.set_fact:
+        cmdb_row:
+          name: "{{ inventory_hostname }}"
+          role: "{{ fipo_role | default('') }}"
+          groups: "{{ group_names }}"
+          inv: "{{ inv_raw.stdout | from_json }}"
+          agent_mode: "{{ (mode_raw.content | default('') | b64decode | trim) or 'tundmatu' }}"
+          audit: "{{ (audit_raw.content | b64decode | from_json).summary if audit_stat.stat.exists else none }}"
+          audit_time: "{{ (audit_raw.content | b64decode | from_json).timestamp if audit_stat.stat.exists else none }}"
+
+- name: CMDB | Armatuurlaua genereerimine
+  hosts: hq-controller
+  gather_facts: false
+  vars:
+    cmdb_dir: /var/www/html
+    cmdb_rows: >-
+      {{ groups['all'] | map('extract', hostvars)
+         | selectattr('cmdb_row', 'defined')
+         | map(attribute='cmdb_row') | sort(attribute='name') | list }}
+    cmdb_seen: "{{ cmdb_rows | map(attribute='name') | list }}"
+    cmdb_missing: "{{ groups['all'] | difference(cmdb_seen) }}"
+    cmdb_generated: "{{ '%Y-%m-%d %H:%M:%S' | strftime }}"
+  tasks:
+    - name: Veendu, et veebijuurkataloog on olemas
+      ansible.builtin.file:
+        path: "{{ cmdb_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Renderda HTML armatuurlaud
+      ansible.builtin.template:
+        src: templates/cmdb.html.j2
+        dest: "{{ cmdb_dir }}/index.html"
+        mode: "0644"
+
+    - name: Kirjuta CMDB andmed JSON-ina
+      ansible.builtin.copy:
+        content: "{{ {'generated': cmdb_generated, 'hosts': cmdb_rows, 'unreachable': cmdb_missing} | to_nice_json }}\n"
+        dest: "{{ cmdb_dir }}/cmdb.json"
+        mode: "0644"
+
+    - name: Käivita nginx, kui see ei tööta (compose käivitab selle tavaliselt ise)
+      ansible.builtin.shell: pgrep -x nginx >/dev/null || nginx
+      changed_when: false
+      failed_when: false
+
+    - name: Kokkuvõte
+      ansible.builtin.debug:
+        msg: "CMDB valmis: {{ cmdb_rows | length }} hosti, kättesaamatud: {{ cmdb_missing | length }} -> http://localhost:8080"

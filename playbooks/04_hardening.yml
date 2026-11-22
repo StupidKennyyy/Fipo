@@ -1,0 +1,167 @@
+---
+# 04_hardening.yml – SSH, sudo ja süsteemi karastamine
+#
+# OHUTUSMEETMED
+#  * enne "PasswordAuthentication no" kontrollib kontroller, et SSH võtmega sisselogimine tõesti töötab
+#  * sshd konfiguratsioon valideeritakse (sshd -t) enne kirjutamist
+#  * sshd laetakse uuesti SIGHUP-iga (systemd puudub konteinerites); olemasolevad ühendused jäävad
+#  * kernel-sysctl'e ei muudeta: konteinerites on need hosti omad ega ole kirjutatavad
+# MÄRKUS: kui konteinerid luuakse uuesti (docker compose down/up), käivita see playbook uuesti.
+#
+# Käivitus: run-playbooks.sh 04
+
+- name: FIPO | SSH, sudo ja süsteemi karastamine
+  hosts: all
+  gather_facts: true
+  vars:
+    ssh_target: "{{ ansible_user | default('root') }}@{{ ansible_host | default(inventory_hostname) }}"
+    ssh_settings:
+      PermitRootLogin: prohibit-password
+      PermitEmptyPasswords: "no"
+      MaxAuthTries: "3"
+      LoginGraceTime: "30"
+      MaxSessions: "4"
+      X11Forwarding: "no"
+      AllowTcpForwarding: "no"
+      AllowAgentForwarding: "no"
+      ClientAliveInterval: "300"
+      ClientAliveCountMax: "2"
+      LogLevel: VERBOSE
+      Banner: /etc/issue.net
+    shadow_mode: "{{ '0000' if ansible_os_family == 'RedHat' else '0640' }}"
+
+  tasks:
+    # ---------------------------------------------------------------- SSH
+    - name: Kontrolli, et võtmepõhine SSH töötab (enne paroolide keelamist)
+      ansible.builtin.command: >-
+        ssh -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5
+        {{ ssh_target }} true
+      delegate_to: localhost
+      register: key_probe
+      changed_when: false
+      failed_when: false
+      when: ansible_connection | default('ssh') != 'local'
+
+    - name: Määra, kas paroolid võib keelata
+      ansible.builtin.set_fact:
+        key_auth_ok: "{{ (ansible_connection | default('ssh') == 'local') or (key_probe.rc | default(1)) == 0 }}"
+
+    - name: Hoiatus, kui võtmega sisselogimine ei tööta
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: võtmega SSH ei tööta -> PasswordAuthentication jääb muutmata (väldin lukustumist)"
+      when: not key_auth_ok
+
+    - name: Juriidiline/turvabänner
+      ansible.builtin.copy:
+        dest: /etc/issue.net
+        mode: "0644"
+        content: |
+          *** FIPO – volitatud ligipääs ***
+          Tegevusi logitakse ja auditeeritakse. Loata kasutus on keelatud.
+
+    - name: sshd_config seaded
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^\s*#?\s*{{ item.key }}\s'
+        line: "{{ item.key }} {{ item.value }}"
+        validate: /usr/sbin/sshd -t -f %s
+        mode: "0600"
+      loop: "{{ ssh_settings | dict2items }}"
+      notify: reload sshd
+
+    - name: PasswordAuthentication no (ainult kui võtmeauth on kinnitatud)
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^\s*#?\s*PasswordAuthentication\s'
+        line: "PasswordAuthentication no"
+        validate: /usr/sbin/sshd -t -f %s
+        mode: "0600"
+      when: key_auth_ok | bool
+      notify: reload sshd
+
+    # --------------------------------------------------------------- sudo
+    - name: Kas sudo on paigaldatud?
+      ansible.builtin.stat:
+        path: /usr/bin/sudo
+      register: sudo_bin
+
+    - name: Sudo karastamine (logi, pty, lühike timestamp)
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-fipo-hardening
+        mode: "0440"
+        content: |
+          # Hallatud Ansible'iga (04_hardening.yml)
+          Defaults use_pty
+          Defaults logfile="/var/log/sudo.log"
+          Defaults passwd_tries=3
+          Defaults timestamp_timeout=5
+          Defaults !visiblepw
+        validate: "visudo -cf %s"
+      when: sudo_bin.stat.exists
+
+    # ------------------------------------------------------------ süsteem
+    - name: Kas /etc/login.defs on olemas?
+      ansible.builtin.stat:
+        path: /etc/login.defs
+      register: login_defs
+
+    - name: Parooli vanuse ja umask'i vaikeväärtused
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: '^\s*#?\s*{{ item.key }}\s'
+        line: "{{ item.key }}   {{ item.value }}"
+      loop:
+        - { key: PASS_MAX_DAYS, value: "90" }
+        - { key: PASS_MIN_DAYS, value: "1" }
+        - { key: PASS_WARN_AGE, value: "7" }
+        - { key: UMASK, value: "027" }
+      when: login_defs.stat.exists
+
+    - name: Core dump'id keelatud (limits.d)
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/10-fipo-core.conf
+        mode: "0644"
+        content: |
+          # Hallatud Ansible'iga (04_hardening.yml)
+          * hard core 0
+      when: ansible_os_family != 'Alpine'
+
+    - name: Kriitilised failid (millised on olemas?)
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop:
+        - { path: /etc/passwd, mode: "0644" }
+        - { path: /etc/group, mode: "0644" }
+        - { path: /etc/shadow, mode: "{{ shadow_mode }}" }
+        - { path: /etc/ssh/sshd_config, mode: "0600" }
+        - { path: /etc/crontab, mode: "0600" }
+      loop_control:
+        label: "{{ item.path }}"
+      register: perm_stat
+
+    - name: Kriitiliste failide õigused
+      ansible.builtin.file:
+        path: "{{ item.item.path }}"
+        mode: "{{ item.item.mode }}"
+      loop: "{{ perm_stat.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+      when: item.stat.exists
+
+    - name: Efektiivne sshd konfiguratsioon (kokkuvõte)
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: sshd_effective
+      changed_when: false
+      failed_when: false
+
+    - name: Kontroll
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: permitrootlogin={{ (sshd_effective.stdout_lines | select('match', '^permitrootlogin') | first | default('?')).split()[-1] }},
+          passwordauthentication={{ (sshd_effective.stdout_lines | select('match', '^passwordauthentication') | first | default('?')).split()[-1] }}
+
+  handlers:
+    - name: reload sshd
+      ansible.builtin.shell: kill -HUP "$(cat /run/sshd.pid)"
+      failed_when: false

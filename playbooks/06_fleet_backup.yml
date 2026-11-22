@@ -1,0 +1,233 @@
+---
+# 06_fleet_backup.yml – krüpteeritud varundus backup-vault serverisse
+#
+# Voog:
+#  1. igal "fleet" hostil: tar.gz (/etc, /home, /root, /var/lib/fipo, /var/log/fipo, /opt/fipo)
+#     -> krüpteeritakse ALLIKAS-hostis (GPG AES-256, sümmeetriline) -> kontrolleri vahekataloog.
+#     Kontrolleril ei ole kunagi lahtikrüpteeritud andmeid.
+#  2. backup-vault: võtab krüpteeritud failid vastu, kontrollib SHA-256, testib lahtikrüpteerimist
+#     (gpg --decrypt | tar tzf), kirjutab SHA256SUMS ja kustutab vanad varukoopiad.
+#
+# Salafraas: keskkonnamuutuja FIPO_BACKUP_PASS (min 16 märki), mis tuleb hq-controlleri
+# environment'i (docker compose) või ansible-vault'ist (-e @vault.yml).
+#   Hoia salafraasi vaulti serverist eraldi – ilma selleta ei saa varukoopiaid taastada!
+#
+# Käivitus: run-playbooks.sh 06      (lisavõtmed: -e backup_retention_days=30)
+
+- name: FIPO | Varundus 1/3 – arhiveerimine ja krüpteerimine hostides
+  hosts: fleet
+  gather_facts: true
+  vars:
+    backup_passphrase: "{{ lookup('env', 'FIPO_BACKUP_PASS') }}"
+    backup_day: "{{ '%Y-%m-%d' | strftime }}"
+    stage_remote: /var/tmp/fipo-backup
+    stage_ctrl: /var/tmp/fipo-stage
+    tar_file: "{{ stage_remote }}/{{ inventory_hostname }}.tar.gz"
+    gpg_file: "{{ stage_remote }}/{{ inventory_hostname }}.tar.gz.gpg"
+    backup_paths: [/etc, /home, /root, /var/lib/fipo, /var/log/fipo, /opt/fipo]
+    gpg_package: "{{ {'Debian': 'gpg', 'RedHat': 'gnupg2', 'Alpine': 'gnupg'}[ansible_os_family] }}"
+  tasks:
+    - name: Salafraasi kontroll
+      ansible.builtin.assert:
+        that:
+          - backup_passphrase | length >= 16
+        fail_msg: >-
+          FIPO_BACKUP_PASS puudub või on liiga lühike (min 16 märki).
+          Lisa see hq-controlleri environment'i või anna -e backup_passphrase=... (parem: ansible-vault).
+        quiet: true
+      run_once: true
+      no_log: true
+
+    - name: Paigalda gpg (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: "{{ gpg_package }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == 'Debian'
+
+    - name: Paigalda gpg (Rocky)
+      ansible.builtin.dnf:
+        name: "{{ gpg_package }}"
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    - name: Paigalda gpg (Alpine)
+      ansible.builtin.command: apk add --no-cache {{ gpg_package }}
+      register: apk_gpg
+      changed_when: "'Installing' in apk_gpg.stdout"
+      when: ansible_os_family == 'Alpine'
+
+    - name: Vahekataloogid
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: [/var/tmp/fipo-backup]
+
+    - name: Vahekataloog kontrolleris
+      ansible.builtin.file:
+        path: "{{ stage_ctrl }}/{{ backup_day }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Arhiveeri (tar.gz; puuduvad kataloogid jäetakse vahele)
+      ansible.builtin.shell: |
+        umask 077
+        cd /
+        paths=""
+        for p in {{ backup_paths | map('regex_replace', '^/', '') | join(' ') }}; do
+          [ -e "$p" ] && paths="$paths $p"
+        done
+        tar -czpf "{{ tar_file }}" \
+          --exclude=root/.ansible \
+          --exclude=opt/fipo/playbooks/reports/incidents \
+          $paths
+      args:
+        executable: /bin/sh
+      register: tar_res
+      changed_when: true
+      failed_when: tar_res.rc not in [0, 1]   # 1 = fail muutus lugemise ajal (normaalne /var/log puhul)
+
+    - name: Krüpteeri arhiiv (GPG AES-256)
+      ansible.builtin.command:
+        argv:
+          - gpg
+          - --batch
+          - --yes
+          - --pinentry-mode
+          - loopback
+          - --passphrase-fd
+          - "0"
+          - --symmetric
+          - --cipher-algo
+          - AES256
+          - --compress-algo
+          - none
+          - -o
+          - "{{ gpg_file }}"
+          - "{{ tar_file }}"
+        stdin: "{{ backup_passphrase }}"
+      no_log: true
+
+    - name: Eemalda krüpteerimata arhiiv
+      ansible.builtin.file:
+        path: "{{ tar_file }}"
+        state: absent
+
+    - name: SHA-256 krüpteeritud failist
+      ansible.builtin.stat:
+        path: "{{ gpg_file }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: gpg_stat
+
+    - name: Tõsta krüpteeritud fail kontrolleri vahekataloogi
+      ansible.builtin.fetch:
+        src: "{{ gpg_file }}"
+        dest: "{{ stage_ctrl }}/{{ backup_day }}/{{ inventory_hostname }}.tar.gz.gpg"
+        flat: true
+
+    - name: Salvesta kontrollsumma
+      ansible.builtin.set_fact:
+        fipo_backup_sha256: "{{ gpg_stat.stat.checksum }}"
+        fipo_backup_size: "{{ gpg_stat.stat.size }}"
+
+    - name: Eemalda hosti vahekataloog
+      ansible.builtin.file:
+        path: /var/tmp/fipo-backup
+        state: absent
+
+- name: FIPO | Varundus 2/3 – vastuvõtt ja kontroll backup-vaultis
+  hosts: backup-vault
+  gather_facts: false
+  vars:
+    backup_passphrase: "{{ lookup('env', 'FIPO_BACKUP_PASS') }}"
+    backup_day: "{{ '%Y-%m-%d' | strftime }}"
+    backup_root: /backups
+    backup_retention_days: 14
+    stage_ctrl: /var/tmp/fipo-stage
+    done_hosts: >-
+      {{ groups['fleet'] | map('extract', hostvars)
+         | selectattr('fipo_backup_sha256', 'defined')
+         | map(attribute='inventory_hostname') | list }}
+  tasks:
+    - name: Päevakataloog
+      ansible.builtin.file:
+        path: "{{ backup_root }}/{{ backup_day }}"
+        state: directory
+        mode: "0700"
+
+    - name: Kopeeri krüpteeritud arhiivid vaulti
+      ansible.builtin.copy:
+        src: "{{ stage_ctrl }}/{{ backup_day }}/{{ item }}.tar.gz.gpg"
+        dest: "{{ backup_root }}/{{ backup_day }}/{{ item }}.tar.gz.gpg"
+        mode: "0600"
+      loop: "{{ done_hosts }}"
+
+    - name: Arvuta vastuvõetud failide SHA-256
+      ansible.builtin.stat:
+        path: "{{ backup_root }}/{{ backup_day }}/{{ item }}.tar.gz.gpg"
+        checksum_algorithm: sha256
+        get_checksum: true
+      loop: "{{ done_hosts }}"
+      register: vault_stat
+
+    - name: Kontrolli terviklust (hosti SHA-256 == vaulti SHA-256)
+      ansible.builtin.assert:
+        that: item.stat.checksum == hostvars[item.item].fipo_backup_sha256
+        fail_msg: "{{ item.item }}: kontrollsumma ei klapi"
+        quiet: true
+      loop: "{{ vault_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Testi lahtikrüpteerimist ja arhiivi struktuuri (gpg --decrypt | tar tzf)
+      ansible.builtin.shell: |
+        set -o pipefail
+        gpg --batch --pinentry-mode loopback --passphrase-fd 0 --decrypt \
+          "{{ backup_root }}/{{ backup_day }}/{{ item }}.tar.gz.gpg" | tar tzf - > /dev/null
+      args:
+        executable: /bin/bash
+        stdin: "{{ backup_passphrase }}"
+      loop: "{{ done_hosts }}"
+      changed_when: false
+      no_log: true
+
+    - name: SHA256SUMS manifest
+      ansible.builtin.shell: cd "{{ backup_root }}/{{ backup_day }}" && sha256sum *.gpg > SHA256SUMS
+      changed_when: true
+
+    - name: Leia aegunud varukoopiad
+      ansible.builtin.find:
+        paths: "{{ backup_root }}"
+        file_type: directory
+        age: "{{ backup_retention_days }}d"
+        recurse: false
+        use_regex: true
+        patterns: ['^\d{4}-\d{2}-\d{2}$']
+      register: old_backups
+
+    - name: Kustuta aegunud varukoopiad
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ old_backups.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when: item.path | basename != backup_day
+
+    - name: Vaulti kokkuvõte
+      ansible.builtin.debug:
+        msg: "Varundatud ({{ done_hosts | length }}/{{ groups['fleet'] | length }}): {{ done_hosts | join(', ') }} -> {{ backup_root }}/{{ backup_day }}"
+
+- name: FIPO | Varundus 3/3 – kontrolleri vahekataloogi puhastus
+  hosts: hq-controller
+  gather_facts: false
+  tasks:
+    - name: Eemalda vahekataloog (sisaldab ainult krüpteeritud faile)
+      ansible.builtin.file:
+        path: /var/tmp/fipo-stage
+        state: absent

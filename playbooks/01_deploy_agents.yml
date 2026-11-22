@@ -1,0 +1,217 @@
+---
+# 01_deploy_agents.yml – Osquery ja telemeetria paigaldus
+#
+# Mida see teeb:
+#  * paigaldab baastööriistad (procps, ca-certificates) Debiani/Ubuntu/Rocky hostidele
+#  * paigaldab osquery (.deb/.rpm) ja seadistab HIDS-ajakava + FIM (file_paths)
+#  * käivitab osqueryd taustaprotsessina (konteinerites puudub systemd)
+#  * Alpine'il (musl) osquery'd ei ole -> "lightweight" režiim: ainult fipo-inventory.py
+#  * paigaldab kõigile hostidele inventuuriagendi /usr/local/bin/fipo-inventory.py
+#
+# Käivitus: run-playbooks.sh 01
+
+- name: FIPO | Osquery ja telemeetria agentide paigaldus
+  hosts: all
+  gather_facts: true
+  vars:
+    osquery_version: "5.12.1"
+    osquery_arch:
+      x86_64: { deb: amd64, rpm: x86_64 }
+      aarch64: { deb: arm64, rpm: aarch64 }
+    osquery_base_url: "https://github.com/osquery/osquery/releases/download/{{ osquery_version }}"
+    osquery_supported: >-
+      {{ ansible_os_family in ['Debian', 'RedHat']
+         and ansible_architecture in osquery_arch }}
+    osquery_flags:
+      - "--config_path=/etc/osquery/osquery.conf"
+      - "--logger_path=/var/log/osquery"
+      - "--pidfile=/var/run/osqueryd.pidfile"
+      - "--database_path=/var/osquery/osquery.db"
+      - "--host_identifier=hostname"
+      - "--disable_events=false"
+      - "--enable_file_events=true"
+      - "--disable_audit=true"
+      - "--utc=true"
+    osquery_conf:
+      options:
+        config_plugin: filesystem
+        logger_plugin: filesystem
+        logger_path: /var/log/osquery
+        disable_logging: false
+        schedule_splay_percent: 10
+        events_expiry: 3600
+        utc: true
+      schedule:
+        system_info:
+          query: "SELECT hostname, cpu_brand, physical_memory FROM system_info;"
+          interval: 3600
+          snapshot: true
+        processes_snapshot:
+          query: "SELECT pid, name, path, cmdline, uid FROM processes;"
+          interval: 300
+          snapshot: true
+        listening_ports:
+          query: "SELECT lp.port, lp.protocol, lp.address, p.name, p.path FROM listening_ports lp LEFT JOIN processes p USING (pid) WHERE lp.port != 0;"
+          interval: 300
+        users:
+          query: "SELECT uid, username, shell, directory FROM users;"
+          interval: 900
+        crontab:
+          query: "SELECT event, command, path FROM crontab;"
+          interval: 900
+        suid_bin:
+          query: "SELECT path, username, permissions FROM suid_bin;"
+          interval: 3600
+        deleted_binaries:
+          query: "SELECT pid, name, path FROM processes WHERE on_disk = 0;"
+          interval: 300
+        file_events:
+          query: "SELECT target_path, action, sha256, time FROM file_events;"
+          removed: false
+          interval: 300
+      file_paths:
+        critical:
+          - /etc/passwd
+          - /etc/shadow
+          - /etc/group
+          - /etc/sudoers
+          - /etc/sudoers.d/%%
+          - /etc/ssh/%%
+          - /etc/cron.d/%%
+          - /root/.ssh/%%
+          - /usr/local/bin/%%
+
+  tasks:
+    - name: Baasistööriistad (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: [ca-certificates, procps]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == 'Debian'
+
+    - name: Baasistööriistad (Rocky/RHEL)
+      ansible.builtin.dnf:
+        name: [procps-ng, ca-certificates]
+        state: present
+      when: ansible_os_family == 'RedHat'
+
+    - name: FIPO kataloogid
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - /var/lib/fipo
+        - /var/log/fipo
+        - /etc/fipo
+
+    - name: Paigalda inventuuriagent
+      ansible.builtin.copy:
+        src: files/fipo-inventory.py
+        dest: /usr/local/bin/fipo-inventory.py
+        mode: "0755"
+
+    - name: Kontrolli, kas osquery on juba olemas
+      ansible.builtin.stat:
+        path: /usr/bin/osqueryd
+      register: osq_bin
+
+    - name: Osquery paigaldus
+      when: osquery_supported | bool and not osq_bin.stat.exists
+      block:
+        - name: Laadi osquery pakett alla
+          ansible.builtin.get_url:
+            url: >-
+              {{ osquery_base_url }}/{{
+                ('osquery_' ~ osquery_version ~ '-1.linux_' ~ osquery_arch[ansible_architecture].deb ~ '.deb')
+                if ansible_os_family == 'Debian' else
+                ('osquery-' ~ osquery_version ~ '-1.linux.' ~ osquery_arch[ansible_architecture].rpm ~ '.rpm') }}
+            dest: "/var/tmp/osquery-pkg.{{ 'deb' if ansible_os_family == 'Debian' else 'rpm' }}"
+            mode: "0644"
+            timeout: 120
+
+        - name: Paigalda osquery (.deb)
+          ansible.builtin.apt:
+            deb: /var/tmp/osquery-pkg.deb
+          when: ansible_os_family == 'Debian'
+
+        - name: Paigalda osquery (.rpm)
+          ansible.builtin.dnf:
+            name: /var/tmp/osquery-pkg.rpm
+            state: present
+            disable_gpg_check: true
+          when: ansible_os_family == 'RedHat'
+      rescue:
+        - name: Osquery paigaldus ebaõnnestus – jätkame lightweight režiimis
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: osquery paigaldus ebaõnnestus, kasutan fipo-inventory.py agenti"
+      always:
+        - name: Eemalda allalaetud pakett
+          ansible.builtin.file:
+            path: "/var/tmp/osquery-pkg.{{ item }}"
+            state: absent
+          loop: [deb, rpm]
+
+    - name: Uuenda osquery olek
+      ansible.builtin.stat:
+        path: /usr/bin/osqueryd
+      register: osq_bin
+
+    - name: Seadista ja käivita osquery
+      when: osq_bin.stat.exists
+      block:
+        - name: Osquery kataloogid
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0750"
+          loop: [/etc/osquery, /var/osquery, /var/log/osquery]
+
+        - name: Osquery konfiguratsioon (ajakava + FIM)
+          ansible.builtin.copy:
+            content: "{{ osquery_conf | to_nice_json }}\n"
+            dest: /etc/osquery/osquery.conf
+            mode: "0640"
+
+        - name: Osquery flagfile
+          ansible.builtin.copy:
+            content: "{{ osquery_flags | join('\n') }}\n"
+            dest: /etc/osquery/osquery.flags
+            mode: "0640"
+
+        - name: Kontrolli, kas osqueryd juba töötab
+          ansible.builtin.command: pgrep -x osqueryd
+          register: osq_running
+          changed_when: false
+          failed_when: false
+
+        - name: Käivita osqueryd taustal (systemd puudub)
+          ansible.builtin.shell: |
+            setsid nohup osqueryd --flagfile=/etc/osquery/osquery.flags --allow_unsafe \
+              >/var/log/osquery/osqueryd.out 2>&1 </dev/null &
+          args:
+            executable: /bin/sh
+          when: osq_running.rc != 0
+
+        - name: Oota, et osqueryd käivituks
+          ansible.builtin.wait_for:
+            timeout: 4
+          when: osq_running.rc != 0
+
+        - name: Kinnita, et osqueryd töötab
+          ansible.builtin.command: pgrep -x osqueryd
+          register: osq_check
+          changed_when: false
+          failed_when: false
+
+    - name: Salvesta agendirežiim
+      ansible.builtin.copy:
+        content: "{{ 'osquery' if (osq_check.rc | default(1)) == 0 else 'lightweight' }}\n"
+        dest: /etc/fipo/agent-mode
+        mode: "0640"
+
+    - name: Kokkuvõte
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: agent={{ 'osquery (töötab)' if (osq_check.rc | default(1)) == 0 else 'lightweight (fipo-inventory.py)' }}

@@ -1,0 +1,136 @@
+---
+# 05_security_audit.yml – Osquery HIDS, FIM ja pahavara jaht
+#
+# Hostil (iga host):
+#  * fipo-audit.py: kontoaudit (lisa-UID0, tühi parool), ld.so.preload, protsessid /tmp'ist ja
+#    kaevandajad, käivitatavad failid ajutistes kataloogides, kahtlased cron-kirjed,
+#    ootamatud kuulavad pordid, nõrk sshd, FIM (SHA-256 baseline, /var/lib/fipo/fim-baseline.json)
+#  * osqueryi HIDS-päringud (kui osquery on paigaldatud): kustutatud binaarid, SUID, pordid+protsessid,
+#    authorized_keys, crontab -> /var/lib/fipo/osquery-hids.json
+# Kontrolleril: aruanded kataloogis /opt/fipo/playbooks/reports/<host>/ ja kokkuvõte.
+#
+# Esimene käivitus loob FIM baseline'i. Pärast tahtlikke muudatusi (03/04): -e fim_rebaseline=true
+# Käivitus: run-playbooks.sh 05
+
+- name: FIPO | Turbeaudit (HIDS + FIM + pahavara jaht)
+  hosts: all
+  gather_facts: false
+  vars:
+    report_dir: /opt/fipo/playbooks/reports
+    fim_rebaseline: false
+    allowed_ports: "{{ fipo_allowed_ports | default([22]) }}"
+    osquery_hids_queries:
+      - name: deleted_binaries
+        sql: "SELECT pid, name, path FROM processes WHERE on_disk = 0;"
+      - name: listening_ports
+        sql: "SELECT lp.port, lp.protocol, lp.address, p.name, p.path FROM listening_ports lp LEFT JOIN processes p USING (pid) WHERE lp.port != 0;"
+      - name: suid_binaries
+        sql: "SELECT path, username, permissions FROM suid_bin;"
+      - name: authorized_keys
+        sql: "SELECT u.username, ak.key_file, ak.algorithm FROM users u JOIN authorized_keys ak USING (uid);"
+      - name: crontab
+        sql: "SELECT event, command, path FROM crontab;"
+      - name: uid0_accounts
+        sql: "SELECT uid, username, shell FROM users WHERE uid = 0;"
+
+  tasks:
+    - name: Paigalda auditiskript
+      ansible.builtin.copy:
+        src: files/fipo-audit.py
+        dest: /usr/local/bin/fipo-audit.py
+        mode: "0755"
+
+    - name: Käivita audit (FIM + pahavara jaht)
+      ansible.builtin.command: >-
+        python3 /usr/local/bin/fipo-audit.py
+        --allowed-ports {{ allowed_ports | join(',') }}
+        --out /var/lib/fipo/audit-latest.json
+        {{ '--rebaseline' if fim_rebaseline | bool else '' }}
+      register: audit_raw
+      changed_when: false
+
+    - name: Parsi auditi tulemus
+      ansible.builtin.set_fact:
+        audit: "{{ audit_raw.stdout | from_json }}"
+
+    - name: Kas osqueryi on olemas?
+      ansible.builtin.stat:
+        path: /usr/bin/osqueryi
+      register: osqi
+
+    - name: Osquery HIDS-päringud
+      ansible.builtin.command: osqueryi --json "{{ item.sql }}"
+      loop: "{{ osquery_hids_queries }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: hids_raw
+      changed_when: false
+      failed_when: false
+      when: osqi.stat.exists
+
+    - name: Salvesta HIDS tulemused hostis
+      ansible.builtin.copy:
+        content: >-
+          {{ dict(hids_raw.results | selectattr('stdout', 'defined')
+                  | map(attribute='item.name')
+                  | zip(hids_raw.results | selectattr('stdout', 'defined')
+                        | map(attribute='stdout') | map('from_json'))) | to_nice_json }}
+        dest: /var/lib/fipo/osquery-hids.json
+        mode: "0600"
+      when: osqi.stat.exists
+
+    - name: Kopeeri audit kontrollerisse
+      ansible.builtin.fetch:
+        src: /var/lib/fipo/audit-latest.json
+        dest: "{{ report_dir }}/{{ inventory_hostname }}/audit.json"
+        flat: true
+
+    - name: Kopeeri HIDS tulemused kontrollerisse
+      ansible.builtin.fetch:
+        src: /var/lib/fipo/osquery-hids.json
+        dest: "{{ report_dir }}/{{ inventory_hostname }}/osquery-hids.json"
+        flat: true
+      when: osqi.stat.exists
+
+    - name: Host kokkuvõte
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ audit.summary if audit.summary else 'leide pole' }}
+          (FIM: {{ audit.fim_files }} faili)
+        # võtmed: critical / high / medium / low / info
+
+- name: FIPO | Audit – koondaruanne
+  hosts: hq-controller
+  gather_facts: false
+  vars:
+    report_dir: /opt/fipo/playbooks/reports
+    audit_hosts: >-
+      {{ groups['all'] | map('extract', hostvars) | selectattr('audit', 'defined') | list }}
+  tasks:
+    - name: Koonda leiud
+      ansible.builtin.set_fact:
+        all_findings: >-
+          {{ audit_hosts | map(attribute='audit') | map(attribute='findings') | flatten
+             | selectattr('severity', 'in', ['critical', 'high']) | list }}
+        total_critical: "{{ audit_hosts | map(attribute='audit.summary.critical', default=0) | sum }}"
+        total_high: "{{ audit_hosts | map(attribute='audit.summary.high', default=0) | sum }}"
+
+    - name: Kirjuta koondaruanne
+      ansible.builtin.copy:
+        dest: "{{ report_dir }}/summary.txt"
+        mode: "0644"
+        content: |
+          FIPO turbeaudit – koondaruanne ({{ '%Y-%m-%d %H:%M:%S' | strftime }})
+          Hoste: {{ audit_hosts | length }} | kriitilisi: {{ total_critical }} | kõrgeid: {{ total_high }}
+          {% for h in audit_hosts %}
+          == {{ h.inventory_hostname }} ==
+          {% for f in h.audit.findings if f.severity in ['critical', 'high'] %}
+            [{{ f.severity }}] {{ f.id }}: {{ f.detail }}
+          {% else %}
+            (kriitilisi/kõrgeid leide pole)
+          {% endfor %}
+          {% endfor %}
+
+    - name: Tulemus
+      ansible.builtin.debug:
+        msg: "Kriitilisi: {{ total_critical }}, kõrgeid: {{ total_high }}. Aruanne: {{ report_dir }}/summary.txt. Reageerimiseks: run-playbooks.sh 07"

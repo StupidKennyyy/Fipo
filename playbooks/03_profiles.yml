@@ -1,0 +1,180 @@
+---
+# 03_profiles.yml – kasutajaprofiilide rändlus ja piirangud
+#
+# * rollipõhised profiilid (dev / fin / app / kiosk) – roll tuleb inventuurist (fipo_role)
+# * rändlus: vana kasutaja (kodukataloog + andmed) nimetatakse ümber uueks (profile_migrations)
+# * piirangud: ressursilimiidid (limits.d), parooli vanus, rbash kioskile, sudo ainult vajadusel,
+#   üldine /etc/profile.d/fipo.sh (TMOUT, umask, ajatempliga ajalugu)
+# * hostid ilma fipo_role-ita (controller, backup-vault, iot-*) jäetakse vahele
+#
+# Algparool tuleb keskkonnamuutujast FIPO_USER_PASS (hq-controlleris). Kui see on tühi,
+# luuakse kontod lukustatud parooliga (sisselogimine ainult SSH võtmega).
+#
+# Käivitus: run-playbooks.sh 03
+#   Rändlus: run-playbooks.sh 03 -e '{"profile_migrations":[{"host":"ws-dev-01","old":"olddev","new":"devuser"}]}'
+
+- name: FIPO | Kasutajaprofiilid ja piirangud
+  hosts: all
+  gather_facts: true
+  vars:
+    initial_password: "{{ lookup('env', 'FIPO_USER_PASS') }}"
+    sudo_group: "{{ 'wheel' if ansible_os_family == 'RedHat' else 'sudo' }}"
+    profile_migrations: []
+    profile_definitions:
+      dev:
+        user: devuser
+        group: developers
+        sudo: true
+        shell: /bin/bash
+        nofile: 8192
+        nproc: 4096
+        maxlogins: 6
+        password_max_days: 90
+      fin:
+        user: finuser
+        group: finance
+        sudo: false
+        shell: /bin/bash
+        nofile: 2048
+        nproc: 1024
+        maxlogins: 3
+        password_max_days: 60
+      app:
+        user: appadmin
+        group: appops
+        sudo: true
+        shell: /bin/bash
+        nofile: 16384
+        nproc: 4096
+        maxlogins: 4
+        password_max_days: 90
+      kiosk:
+        user: kioskuser
+        group: kioskuser
+        sudo: false
+        shell: /usr/local/bin/rbash
+        nofile: 1024
+        nproc: 256
+        maxlogins: 2
+        password_max_days: 180
+    profile: "{{ profile_definitions[fipo_role] if (fipo_role is defined and fipo_role in profile_definitions) else none }}"
+
+  tasks:
+    - name: Rolli kontroll
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: rolli (fipo_role) pole, profiili ei rakendata"
+      when: profile is none
+
+    - name: Profiili rakendamine
+      when: profile is not none
+      block:
+        - name: Rändlus – leia vanad kasutajad selle hosti jaoks
+          ansible.builtin.getent:
+            database: passwd
+            key: "{{ item.old }}"
+            fail_key: false
+          loop: "{{ profile_migrations | selectattr('host', 'equalto', inventory_hostname) | list }}"
+          register: old_users
+
+        - name: Rändlus – nimeta kasutaja ja kodukataloog ümber (andmed säilivad)
+          ansible.builtin.command: >-
+            usermod -l {{ item.item.new }} -d /home/{{ item.item.new }} -m {{ item.item.old }}
+          loop: "{{ old_users.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.old }} -> {{ item.item.new }}"
+          when: item.ansible_facts.getent_passwd[item.item.old] is not none
+
+        - name: Rändlus – nimeta vana primaarne grupp ümber
+          ansible.builtin.command: groupmod -n {{ item.item.new }} {{ item.item.old }}
+          loop: "{{ old_users.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item.old }}"
+          when: item.ansible_facts.getent_passwd[item.item.old] is not none
+          failed_when: false
+
+        - name: Rbash kioskile (bash restricted-režiimis)
+          ansible.builtin.file:
+            src: /bin/bash
+            dest: /usr/local/bin/rbash
+            state: link
+          when: profile.shell.endswith('rbash')
+
+        - name: Luba rbash /etc/shells failis
+          ansible.builtin.lineinfile:
+            path: /etc/shells
+            line: /usr/local/bin/rbash
+            create: true
+            mode: "0644"
+          when: profile.shell.endswith('rbash')
+
+        - name: Profiili grupp
+          ansible.builtin.group:
+            name: "{{ profile.group }}"
+            state: present
+
+        - name: Kasutaja
+          ansible.builtin.user:
+            name: "{{ profile.user }}"
+            group: "{{ profile.group }}"
+            groups: "{{ [sudo_group] if profile.sudo else [] }}"
+            append: false
+            shell: "{{ profile.shell }}"
+            create_home: true
+            home: "/home/{{ profile.user }}"
+            umask: "077"
+            update_password: on_create
+            password: "{{ initial_password | password_hash('sha512', inventory_hostname | hash('md5') | truncate(16, True, '')) if initial_password | length > 0 else omit }}"
+            password_lock: "{{ initial_password | length == 0 }}"
+            password_expire_max: "{{ profile.password_max_days }}"
+            password_expire_min: 1
+            password_expire_warn: 7
+          no_log: true
+
+        - name: Ressursilimiidid (pam_limits)
+          ansible.builtin.copy:
+            dest: "/etc/security/limits.d/90-fipo-{{ profile.user }}.conf"
+            mode: "0644"
+            content: |
+              # Hallatud Ansible'iga (03_profiles.yml)
+              {{ profile.user }} hard nofile  {{ profile.nofile }}
+              {{ profile.user }} hard nproc   {{ profile.nproc }}
+              {{ profile.user }} hard maxlogins {{ profile.maxlogins }}
+              {{ profile.user }} hard core    0
+
+        - name: Rollipõhine profiilifail (idle-timeout, umask, ajatempliga ajalugu)
+          ansible.builtin.copy:
+            dest: /etc/profile.d/fipo.sh
+            mode: "0644"
+            content: |
+              # Hallatud Ansible'iga (03_profiles.yml)
+              umask 027
+              export HISTTIMEFORMAT="%F %T "
+              export HISTSIZE=2000
+              {% if fipo_role == 'kiosk' %}
+              # Kiosk: 10 min jõudeolek -> väljalogimine, PATH piiratud
+              readonly TMOUT=600
+              export TMOUT
+              readonly PATH=/usr/local/bin
+              {% else %}
+              readonly TMOUT=1800
+              export TMOUT
+              {% endif %}
+
+        - name: Sudo piirang – ainult profiili grupp
+          ansible.builtin.copy:
+            dest: "/etc/sudoers.d/91-fipo-{{ profile.group }}"
+            mode: "0440"
+            content: |
+              # Hallatud Ansible'iga (03_profiles.yml)
+              %{{ profile.group }} ALL=(ALL) ALL
+            validate: "visudo -cf %s"
+          when: profile.sudo
+
+        - name: Kasutaja olek (kontroll)
+          ansible.builtin.command: id {{ profile.user }}
+          register: id_out
+          changed_when: false
+
+        - name: Kokkuvõte
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }} [{{ fipo_role }}]: {{ id_out.stdout }}"

@@ -1,0 +1,320 @@
+---
+# 07_incident_response.yml – automaatne avariitaaste ja intsidentide käsitlus
+#
+# Kolm osa (sildid):
+#  heal    – isetaastus: osqueryd ja nginx taaskäivitus, kui need on maas; varukoopia värskuse kontroll
+#  contain – intsidendi käsitlus 05 auditi põhjal (high/critical leiud):
+#            forensic snapshot -> kahtlaste protsesside peatamine -> failide karantiin
+#            (ei kustutata, tõstetakse /var/lib/fipo/quarantine, chmod 000) -> kahtlaste kontode lukustus
+#            -> korduvaudit. Valikuline võrguisolatsioon (-e ir_isolate=true, vajab iptables + NET_ADMIN).
+#  restore – avariitaaste varukoopiast (ainult selgesõnalisel käsul, vt allpool)
+#
+# Käivitus:
+#   run-playbooks.sh 07                        # heal + contain
+#   run-playbooks.sh 07 -e ir_dry_run=true     # ainult plaan + forensic snapshot, süsteemi ei muudeta
+#   run-playbooks.sh 07 --tags heal
+#   Taaste:
+#   run-playbooks.sh 07 --tags restore -e restore_host=ws-dev-01 -e confirm_restore=yes
+#     valikud: -e restore_day=2026-11-20  -e '{"restore_paths":["home","var/lib/fipo"]}'
+#     NB! "etc" lisamine taastab ka passwd/shadow/sshd_config – tee seda teadlikult.
+
+# =============================================================== HEAL
+- name: FIPO | Isetaastus (heal)
+  hosts: all
+  gather_facts: false
+  tags: [heal]
+  tasks:
+    - name: Kas osqueryd on paigaldatud?
+      ansible.builtin.stat:
+        path: /usr/bin/osqueryd
+      register: osqd
+
+    - name: Kas osqueryd töötab?
+      ansible.builtin.command: pgrep -x osqueryd
+      register: osq_proc
+      changed_when: false
+      failed_when: false
+      when: osqd.stat.exists
+
+    - name: Käivita osqueryd uuesti
+      ansible.builtin.shell: |
+        setsid nohup osqueryd --flagfile=/etc/osquery/osquery.flags --allow_unsafe \
+          >/var/log/osquery/osqueryd.out 2>&1 </dev/null &
+      args:
+        executable: /bin/sh
+      when: osqd.stat.exists and osq_proc.rc != 0
+
+    - name: Kas nginx töötab (ainult kontroller)?
+      ansible.builtin.shell: pgrep -x nginx >/dev/null || { nginx && echo restarted; }
+      register: nginx_heal
+      changed_when: "'restarted' in nginx_heal.stdout"
+      failed_when: false
+      when: inventory_hostname == 'hq-controller'
+
+    - name: Hoiatus, kui nginx ei käivitunud
+      ansible.builtin.debug:
+        msg: "nginx ei käivitunud: {{ nginx_heal.stderr | default('') }}"
+      when: nginx_heal.rc | default(0) != 0
+
+- name: FIPO | Varukoopia värskuse kontroll
+  hosts: backup-vault
+  gather_facts: false
+  tags: [heal]
+  tasks:
+    - name: Leia viimase 2 päeva varukoopiad
+      ansible.builtin.find:
+        paths: /backups
+        patterns: ['*.tar.gz.gpg']
+        recurse: true
+        age: -2d
+      register: fresh_backups
+
+    - name: Hoiatus aegunud varukoopiate kohta
+      ansible.builtin.debug:
+        msg: "HOIATUS: viimase 2 päeva jooksul pole ühtegi varukoopiat – käivita run-playbooks.sh 06"
+      when: fresh_backups.matched == 0
+
+# ============================================================= CONTAIN
+- name: FIPO | Intsidendi käsitlus (contain)
+  hosts: all
+  gather_facts: false
+  tags: [contain]
+  vars:
+    ir_dry_run: false
+    ir_isolate: false
+    ir_report_dir: /opt/fipo/playbooks/reports/incidents
+    allowed_ports: "{{ fipo_allowed_ports | default([22]) }}"
+    quarantine_dir: /var/lib/fipo/quarantine
+  tasks:
+    - name: Kas auditi tulemus on olemas?
+      ansible.builtin.stat:
+        path: /var/lib/fipo/audit-latest.json
+      register: audit_file
+
+    - name: Loe viimane audit
+      ansible.builtin.slurp:
+        src: /var/lib/fipo/audit-latest.json
+      register: audit_raw
+      when: audit_file.stat.exists
+
+    - name: Eralda tõsised leiud
+      ansible.builtin.set_fact:
+        ir_findings: >-
+          {{ ((audit_raw.content | b64decode | from_json).findings
+              | selectattr('severity', 'in', ['critical', 'high']) | list)
+             if audit_file.stat.exists else [] }}
+        ir_ts: "{{ '%Y%m%dT%H%M%S' | strftime }}"
+
+    - name: Plaan
+      ansible.builtin.set_fact:
+        ir_kill: "{{ ir_findings | selectattr('id', 'equalto', 'suspicious_process') | list }}"
+        ir_quarantine: >-
+          {{ ir_findings | selectattr('id', 'in', ['suspicious_file', 'ld_preload'])
+             | selectattr('path', 'defined') | map(attribute='path') | unique | list }}
+        ir_lock_users: >-
+          {{ ir_findings | selectattr('id', 'in', ['uid0_extra', 'empty_password'])
+             | selectattr('user', 'defined') | map(attribute='user') | unique | list }}
+
+    - name: Host ilma tõsiste leidudeta
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: tõsiseid leide pole"
+      when: ir_findings | length == 0
+
+    - name: Intsident tuvastatud
+      when: ir_findings | length > 0
+      block:
+        - name: Plaani väljastus
+          ansible.builtin.debug:
+            msg:
+              - "{{ inventory_hostname }}: {{ ir_findings | length }} tõsist leidu ({{ 'DRY-RUN' if ir_dry_run | bool else 'rakendan' }})"
+              - "peatan protsessid: {{ ir_kill | map(attribute='pid') | list }}"
+              - "karantiini: {{ ir_quarantine }}"
+              - "lukustan kontod: {{ ir_lock_users }}"
+
+        - name: Forensic snapshot (enne mingeid muudatusi)
+          ansible.builtin.shell: |
+            out=/var/lib/fipo/incident-{{ ir_ts }}.txt
+            {
+              echo "### date";            date -u
+              echo "### processes";        ps auxww 2>/dev/null || ps
+              echo "### tcp (/proc/net)";  cat /proc/net/tcp /proc/net/tcp6 2>/dev/null
+              echo "### passwd";           cat /etc/passwd
+              echo "### sudoers.d";        ls -la /etc/sudoers.d 2>/dev/null
+              echo "### ld.so.preload";    cat /etc/ld.so.preload 2>/dev/null
+              echo "### tmp dirs";         ls -laR /tmp /var/tmp /dev/shm 2>/dev/null | head -n 300
+              echo "### cron";             ls -la /etc/cron.d /var/spool/cron* 2>/dev/null
+              echo "### auth log (tail)";  tail -n 200 /var/log/auth.log /var/log/secure 2>/dev/null
+              echo "### osquery results";  tail -n 100 /var/log/osquery/osqueryd.results.log 2>/dev/null
+              echo "### leiud";            cat /var/lib/fipo/audit-latest.json
+            } > "$out" 2>&1
+            chmod 600 "$out"
+          args:
+            executable: /bin/sh
+          changed_when: true
+
+        - name: Too snapshot kontrollerisse
+          ansible.builtin.fetch:
+            src: "/var/lib/fipo/incident-{{ ir_ts }}.txt"
+            dest: "{{ ir_report_dir }}/{{ inventory_hostname }}/{{ ir_ts }}.txt"
+            flat: true
+
+        - name: Peata kahtlased protsessid (kontrollib, et PID viitab samale binaarile)
+          ansible.builtin.command:
+            argv:
+              - sh
+              - -c
+              - '[ "$(readlink /proc/$1/exe)" = "$2" ] && kill -9 "$1"'
+              - sh
+              - "{{ item.pid }}"
+              - "{{ item.exe }}"
+          loop: "{{ ir_kill }}"
+          loop_control:
+            label: "pid {{ item.pid }} {{ item.exe }}"
+          failed_when: false
+          when: not ir_dry_run | bool
+
+        - name: Karantiin (fail liigutatakse ja chmod 000, mitte ei kustutata)
+          ansible.builtin.command:
+            argv:
+              - sh
+              - -c
+              - 'mkdir -p "$2" && chmod 700 "$2" && f="$2/{{ ir_ts }}$(echo "$1" | tr / _)" && mv -- "$1" "$f" && chmod 000 "$f"'
+              - sh
+              - "{{ item }}"
+              - "{{ quarantine_dir }}"
+          loop: "{{ ir_quarantine }}"
+          failed_when: false
+          when: not ir_dry_run | bool
+
+        - name: Lukusta kahtlased kontod
+          ansible.builtin.command: passwd -l {{ item }}
+          loop: "{{ ir_lock_users }}"
+          failed_when: false
+          when: not ir_dry_run | bool
+
+        - name: Võrguisolatsioon (lubab ainult kontrolleri SSH, vajab iptables)
+          ansible.builtin.shell: |
+            iptables -I INPUT 1 -p tcp --dport 22 -s {{ hostvars['hq-controller'].ansible_default_ipv4.address | default('172.30.10.10') }} -j ACCEPT &&
+            iptables -I INPUT 2 -i lo -j ACCEPT &&
+            iptables -A INPUT -j DROP
+          args:
+            executable: /bin/sh
+          register: iso
+          failed_when: false
+          when: ir_isolate | bool and not ir_dry_run | bool and ir_findings | selectattr('severity', 'equalto', 'critical') | list | length > 0
+
+        - name: Teade, kui isolatsioon ei õnnestunud
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: iptables isolatsioon ei õnnestunud (konteineril puudub NET_ADMIN?). Ühenda host hostimasinas: docker network disconnect <võrk> {{ inventory_hostname }}"
+          when: iso is defined and iso.rc | default(0) != 0
+
+        - name: Korduvaudit (kontrolli, kas leiud kadusid)
+          ansible.builtin.command: >-
+            python3 /usr/local/bin/fipo-audit.py --allowed-ports {{ allowed_ports | join(',') }}
+            --out /var/lib/fipo/audit-latest.json
+          register: recheck
+          changed_when: false
+          when: not ir_dry_run | bool
+
+        - name: Korduvaudi tulemus
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }}: allesjäänud {{ (recheck.stdout | from_json).summary }} (lisa-UID0 kontod ja FIM-muutused vajavad käsitsi ülevaatust)"
+          when: not ir_dry_run | bool
+
+# ============================================================= RESTORE
+- name: FIPO | Taaste 1/2 – leia värskeim varukoopia vaultist
+  hosts: backup-vault
+  gather_facts: false
+  tags: [restore, never]
+  vars:
+    backup_root: /backups
+    stage_ctrl: /var/tmp/fipo-stage
+  tasks:
+    - name: Kontrolli parameetreid
+      ansible.builtin.assert:
+        that:
+          - restore_host is defined
+          - restore_host in groups['fleet']
+          - confirm_restore | default('no') == 'yes'
+        fail_msg: "Kasuta: --tags restore -e restore_host=<host> -e confirm_restore=yes"
+        quiet: true
+
+    - name: Leia hosti varukoopiad
+      ansible.builtin.find:
+        paths: "{{ backup_root }}"
+        patterns: ["{{ restore_host }}.tar.gz.gpg"]
+        recurse: true
+      register: found
+
+    - name: Vali varukoopia (restore_day või värskeim)
+      ansible.builtin.set_fact:
+        chosen: >-
+          {{ (found.files | selectattr('path', 'search', '/' ~ restore_day ~ '/') | list | first)
+             if restore_day is defined else
+             (found.files | sort(attribute='path') | last) }}
+
+    - name: Tõsta valitud krüpteeritud arhiiv kontrollerisse
+      ansible.builtin.fetch:
+        src: "{{ chosen.path }}"
+        dest: "{{ stage_ctrl }}/restore/{{ restore_host }}.tar.gz.gpg"
+        flat: true
+
+    - name: Valitud varukoopia
+      ansible.builtin.debug:
+        msg: "Taastan {{ restore_host }} <- {{ chosen.path }}"
+
+- name: FIPO | Taaste 2/2 – taasta sihthostis
+  hosts: "{{ restore_host | default('none') }}"
+  gather_facts: false
+  tags: [restore, never]
+  vars:
+    backup_passphrase: "{{ lookup('env', 'FIPO_BACKUP_PASS') }}"
+    stage_ctrl: /var/tmp/fipo-stage
+    restore_paths: [home, var/lib/fipo]
+    work_dir: /var/tmp/fipo-restore
+  tasks:
+    - name: Vahekataloog sihthostis
+      ansible.builtin.file:
+        path: "{{ work_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Kopeeri krüpteeritud arhiiv sihthosti
+      ansible.builtin.copy:
+        src: "{{ stage_ctrl }}/restore/{{ inventory_hostname }}.tar.gz.gpg"
+        dest: "{{ work_dir }}/backup.tar.gz.gpg"
+        mode: "0600"
+
+    - name: Krüpteeri lahti
+      ansible.builtin.command:
+        argv: [gpg, --batch, --yes, --pinentry-mode, loopback, --passphrase-fd, "0", --decrypt, -o, "{{ work_dir }}/backup.tar.gz", "{{ work_dir }}/backup.tar.gz.gpg"]
+        stdin: "{{ backup_passphrase }}"
+      no_log: true
+
+    - name: Kontrolli, et soovitud rajad on arhiivis
+      ansible.builtin.shell: tar -tzf "{{ work_dir }}/backup.tar.gz" | grep -q -E '^({{ restore_paths | join("|") }})(/|$)'
+      changed_when: false
+
+    - name: Taasta valitud rajad (/ juurde, õigused säilivad)
+      ansible.builtin.command:
+        argv: "{{ ['tar', '-xzpf', work_dir ~ '/backup.tar.gz', '-C', '/'] + restore_paths }}"
+
+    - name: Puhasta lahtikrüpteeritud andmed
+      ansible.builtin.shell: |
+        command -v shred >/dev/null && shred -u "{{ work_dir }}/backup.tar.gz" || rm -f "{{ work_dir }}/backup.tar.gz"
+        rm -rf "{{ work_dir }}"
+      changed_when: true
+
+    - name: Taaste valmis
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: taastatud {{ restore_paths | join(', ') }}. Soovitus: run-playbooks.sh 05 -e fim_rebaseline=true"
+
+- name: FIPO | Taaste – kontrolleri vahekataloogi puhastus
+  hosts: hq-controller
+  gather_facts: false
+  tags: [restore, never]
+  tasks:
+    - name: Eemalda vahekataloog
+      ansible.builtin.file:
+        path: /var/tmp/fipo-stage
+        state: absent
