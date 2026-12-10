@@ -1,0 +1,71 @@
+---
+- name: Collect endpoint security readings
+  hosts: managed
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Run read-only audit in the endpoint namespace
+      ansible.builtin.script: ../scripts/fipo-audit.py
+      args:
+        executable: /usr/bin/python3
+      register: reading
+      changed_when: false
+
+    - name: Decode audit reading
+      ansible.builtin.set_fact:
+        report: "{{ reading.stdout | from_json }}"
+
+- name: Compare against the controller baseline and publish alerts
+  hosts: localhost
+  gather_facts: false
+  vars:
+    state: /root/.ssh/fipo-security
+  tasks:
+    - name: Create a private baseline directory in the persistent controller volume
+      ansible.builtin.file:
+        path: "{{ state }}"
+        state: directory
+        mode: "0700"
+
+    - name: Verify that all four expected files could be hashed before recording
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].report.hashes | length == 4
+          - hostvars[item].report.hashes.values() | reject('none') | list | length == 4
+      loop: "{{ groups['managed'] }}"
+      when: record_baseline | default(false) | bool
+
+    - name: Save initial hashes once, never replace an existing baseline
+      ansible.builtin.copy:
+        dest: "{{ state }}/{{ item }}.json"
+        content: "{{ hostvars[item].report.hashes | to_nice_json }}"
+        force: false
+        mode: "0600"
+      loop: "{{ groups['managed'] }}"
+      when: record_baseline | default(false) | bool
+
+    - name: Render HTML report
+      ansible.builtin.copy:
+        dest: /var/www/html/security.html
+        mode: "0644"
+        content: |
+          <!doctype html>
+          <html lang="et">
+          <meta charset="utf-8">
+          <title>Fipo turvaseire</title>
+          <style>body{font:16px system-ui;margin:2rem}th,td{padding:.5rem;text-align:left;border-bottom:1px solid #ccc}.alert{color:#b00020;font-weight:bold}</style>
+          <h1>Fipo turvaseire</h1>
+          <p>Kontroll: {{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S UTC') }}. <a href="/">Tagasi CMDB lehele</a></p>
+          <table><thead><tr><th>Seade</th><th>Kriitilised failid</th><th>UID 0 kõrvalekalded</th><th>Kustutatud binaarid</th><th>Ootamatud TCP pordid</th></tr></thead><tbody>
+          {% for node in groups['managed'] %}
+          {% set r = hostvars[node].report %}
+          {% set old = (lookup('ansible.builtin.file', state ~ '/' ~ node ~ '.json', errors='ignore') | default('{}', true) | from_json) %}
+          {% set unexpected = r.ports | difference([22]) | sort %}
+          <tr><td>{{ node | e }}</td>
+          <td class="{{ 'alert' if old != r.hashes else '' }}">{% if not old %}Võrdlusseis puudub{% else %}{% for path in r.hashes if r.hashes[path] != old.get(path) %}{{ path | e }} {% else %}OK{% endfor %}{% endif %}</td>
+          <td class="{{ 'alert' if r.accounts else '' }}">{{ r.accounts | join(', ') | default('OK', true) | e }}</td>
+          <td class="{{ 'alert' if r.processes else '' }}">{% for p in r.processes %}{{ p.name | e }} ({{ p.pid | e }}) {% else %}OK{% endfor %}</td>
+          <td class="{{ 'alert' if unexpected else '' }}">{{ unexpected | join(', ') | default('OK', true) }}</td></tr>
+          {% endfor %}
+          </tbody></table>
+          </html>

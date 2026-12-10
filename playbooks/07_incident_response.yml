@@ -1,0 +1,17 @@
+---
+- name: Verify the vault and rehearse restoring only the synthetic finance file
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Require a recorded backup id
+      ansible.builtin.assert:
+        that:
+          - backup_id is defined
+          - backup_id | string is match('^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$')
+    - name: Verify and restore the synthetic file without touching the live directory
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /project/scripts/fipo-vault.py, drill, --backup-id, "{{ backup_id }}"]
+      register: rehearsal
+    - name: Report timed restore
+      ansible.builtin.debug:
+        var: rehearsal.stdout_lines

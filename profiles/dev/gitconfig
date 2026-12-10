@@ -1,0 +1,5 @@
+[user]
+    name = Fipo Developer
+    email = developer@fipo.test
+[init]
+    defaultBranch = main

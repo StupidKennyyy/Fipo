@@ -1,0 +1,96 @@
+---
+- name: Set up the finance profile
+  hosts: ws-fin-01
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Create the finance user with no supplementary groups
+      ansible.builtin.user:
+        name: raamatupidaja
+        shell: /bin/bash
+        groups: ""
+        create_home: true
+
+    - name: Apply the private file creation mask for login and interactive shells
+      ansible.builtin.copy:
+        src: ../profiles/fin/bash-profile
+        dest: "/home/raamatupidaja/{{ item }}"
+        owner: raamatupidaja
+        mode: "0600"
+      loop: [.bash_profile, .bashrc]
+
+    - name: Create the private finance directory
+      ansible.builtin.file:
+        path: /home/raamatupidaja/Raamatupidamine_2026
+        state: directory
+        owner: raamatupidaja
+        mode: "0700"
+
+- name: Set up the restricted kiosk profile
+  hosts: kiosk-lobby
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Create the restricted kiosk user with no supplementary groups
+      ansible.builtin.user:
+        name: kiosk
+        shell: /bin/rbash
+        groups: ""
+        create_home: false
+
+    - name: Create root-owned kiosk directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [/home/kiosk, /opt/fipo-kiosk/bin]
+
+    - name: Install root-owned restricted startup files
+      ansible.builtin.copy:
+        src: ../profiles/kiosk/bash-profile
+        dest: "/home/kiosk/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [.bash_profile, .bashrc]
+
+    - name: Provide a single kiosk command
+      ansible.builtin.copy:
+        dest: /opt/fipo-kiosk/bin/kiosk-info
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          printf '%s\n' 'Fipo fuajee infokiosk'
+
+- name: Set up the developer profile
+  hosts: ws-dev-01
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Create the developer account
+      ansible.builtin.user:
+        name: arendaja
+        shell: /bin/bash
+        create_home: true
+
+    - name: Install developer settings
+      ansible.builtin.copy:
+        src: "../profiles/dev/{{ item }}"
+        dest: "/home/arendaja/.{{ item }}"
+        owner: arendaja
+        group: arendaja
+        mode: "0644"
+      loop: [bashrc, gitconfig]
+
+    - name: Allow sudo for the local lab developer
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/91-arendaja
+        owner: root
+        group: root
+        mode: "0440"
+        content: "arendaja ALL=(ALL) NOPASSWD: ALL\n"
+        validate: /usr/sbin/visudo -cf %s

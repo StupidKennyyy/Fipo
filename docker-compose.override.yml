@@ -1,0 +1,14 @@
+services:
+  ws-dev-01:
+    image: fipo-ws-dev-01:dev-tools
+    build:
+      args:
+        FLEET_DEV_TOOLS: "1"
+  hq-controller:
+    ports:
+      - "127.0.0.1:8080:80"
+    networks:
+      dashboard_ingress: {}
+networks:
+  dashboard_ingress:
+    driver: bridge

@@ -1,0 +1,13 @@
+---
+- name: Encrypt and store the four lab backup sources
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Run the controller backup workflow
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /project/scripts/fipo-vault.py, "{{ 'backup-and-drill' if rehearse_restore | default(false) | bool else 'backup' }}"]
+      register: backup_result
+
+    - name: Report vault contents and any restore rehearsal result
+      ansible.builtin.debug:
+        var: backup_result.stdout_lines

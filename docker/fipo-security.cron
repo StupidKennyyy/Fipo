@@ -1,0 +1,4 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/10 * * * * root cd /project && /usr/bin/flock -n /run/fipo-hardening.lock /usr/bin/ansible-playbook playbooks/04_hardening.yml >> /var/log/fipo-hardening.log 2>&1
+3,13,23,33,43,53 * * * * root cd /project && /usr/bin/flock -n /run/fipo-audit.lock /usr/bin/ansible-playbook playbooks/05_security_audit.yml >> /var/log/fipo-audit.log 2>&1

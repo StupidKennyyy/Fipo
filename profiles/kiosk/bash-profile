@@ -1,0 +1,2 @@
+export PATH=/opt/fipo-kiosk/bin
+readonly PATH

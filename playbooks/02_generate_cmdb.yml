@@ -1,0 +1,131 @@
+---
+- name: Collect inventory from the fleet and controller
+  hosts: "managed:localhost"
+  gather_facts: true
+  tasks:
+    - name: Count installed packages with Osquery
+      ansible.builtin.command:
+        argv: [osqueryi, --json, "{{ package_sql }}"]
+      vars:
+        package_sql: >-
+          SELECT count(*) AS total FROM
+          {{ 'rpm_packages' if ansible_facts.os_family == 'RedHat'
+             else 'deb_packages' }};
+      register: osquery_packages
+      changed_when: false
+      when: inventory_hostname not in ['localhost', 'iot-sensor-1']
+
+    - name: Get Alpine package count
+      ansible.builtin.command: /usr/local/bin/fleet-telemetry
+      register: alpine_inventory
+      changed_when: false
+      when: inventory_hostname == 'iot-sensor-1'
+
+    - name: Get the controller package list
+      ansible.builtin.command: dpkg-query -W
+      register: controller_packages
+      changed_when: false
+      when: inventory_hostname == 'localhost'
+
+    - name: Normalize package counts
+      ansible.builtin.set_fact:
+        cmdb_packages: >-
+          {%- if inventory_hostname == 'localhost' -%}
+          {{ controller_packages.stdout_lines | length }}
+          {%- elif inventory_hostname == 'iot-sensor-1' -%}
+          {{ (alpine_inventory.stdout | from_json).package_count }}
+          {%- else -%}
+          {{ (osquery_packages.stdout | from_json)[0].total }}
+          {%- endif -%}
+
+
+    - name: Collect login-shell accounts and listening ports with Osquery
+      become: true
+      ansible.builtin.command:
+        argv: [osqueryi, --json, "{{ item }}"]
+      loop:
+        - >-
+          SELECT username FROM users WHERE shell != ''
+          AND shell NOT LIKE '%/nologin' AND shell NOT LIKE '%/false'
+          ORDER BY username;
+        - >-
+          SELECT DISTINCT port FROM listening_ports WHERE port > 0
+          AND protocol IN (6, 17) ORDER BY port;
+      register: osquery_details
+      changed_when: false
+      when: inventory_hostname not in ['localhost', 'iot-sensor-1']
+
+    - name: Collect equivalent local details on Alpine and the controller
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, pwd
+            from pathlib import Path
+            users = sorted(u.pw_name for u in pwd.getpwall()
+                           if u.pw_shell and not u.pw_shell.endswith(('/nologin', '/false')))
+            ports = set()
+            for proto, state in [('tcp', '0A'), ('tcp6', '0A'), ('udp', '07'), ('udp6', '07')]:
+                path = Path('/proc/net') / proto
+                if path.exists():
+                    for line in path.read_text().splitlines()[1:]:
+                        fields = line.split()
+                        if fields[3] == state:
+                            port = int(fields[1].rsplit(':', 1)[1], 16)
+                            if port:
+                                ports.add(port)
+            print(json.dumps({'users': users, 'ports': sorted(ports)}))
+      register: local_details
+      changed_when: false
+      when: inventory_hostname in ['localhost', 'iot-sensor-1']
+
+    - name: Normalize Osquery results
+      ansible.builtin.set_fact:
+        cmdb_details:
+          users: "{{ (osquery_details.results[0].stdout | from_json) | map(attribute='username') | unique | list }}"
+          ports: "{{ (osquery_details.results[1].stdout | from_json) | map(attribute='port') | map('int') | unique | sort }}"
+      when: inventory_hostname not in ['localhost', 'iot-sensor-1']
+
+    - name: Normalize local results
+      ansible.builtin.set_fact:
+        cmdb_details: "{{ local_details.stdout | from_json }}"
+      when: inventory_hostname in ['localhost', 'iot-sensor-1']
+
+- name: Write the CMDB dashboard on the controller
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Create the web directory
+      ansible.builtin.file:
+        path: /var/www/html
+        state: directory
+        mode: "0755"
+
+    - name: Render the fleet inventory
+      ansible.builtin.copy:
+        dest: /var/www/html/index.html
+        mode: "0644"
+        content: |
+          <!doctype html>
+          <html lang="et">
+          <meta charset="utf-8">
+          <meta http-equiv="refresh" content="30">
+          <title>Fipo CMDB</title>
+          <style>
+            body { font: 16px system-ui; margin: 2rem; }
+            th, td { padding: .5rem; border-bottom: 1px solid #ccc; text-align: left; }
+          </style>
+          <h1>Fipo 2026: seadmepark</h1>
+          <p><a href="/security.html">Turvaseire</a></p>
+          <p>Uuendatud: {{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S UTC') }}</p>
+          <table>
+          <thead><tr><th>Seade</th><th>Tsoon</th><th>IP</th><th>OS</th><th>Tuum</th><th>RAM (MiB)</th><th>Paketid</th><th>Sisselogimiskestaga kontod</th><th>Kuulavad pordid</th></tr></thead>
+          <tbody>
+          {% for node in ['localhost'] + groups['managed'] %}
+          {% set h = hostvars[node] %}
+          <tr><td>{{ ('hq-controller' if node == 'localhost' else node) | e }}</td><td>{{ h.fleet_zone | default('mgmt / corp / iot') | e }}</td><td>{{ h.ansible_host | default('172.30.10.10 (mgmt)') | e }}</td><td>{{ h.ansible_facts.distribution | e }} {{ h.ansible_facts.distribution_version | e }}</td><td>{{ h.ansible_facts.kernel | e }}</td><td>{{ h.ansible_facts.memtotal_mb | default('N/A') }}</td><td>{{ h.cmdb_packages }}</td><td>{{ h.cmdb_details.users | join(', ') | default('–', true) | e }}</td><td>{{ h.cmdb_details.ports | join(', ') | default('–', true) | e }}</td></tr>
+          {% endfor %}
+          </tbody>
+          </table>
+          </html>

@@ -1,0 +1,3 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/2 * * * * root cd /project && /usr/bin/flock -n /run/fipo-cmdb.lock /usr/bin/ansible-playbook playbooks/02_generate_cmdb.yml >> /var/log/fipo-cmdb.log 2>&1

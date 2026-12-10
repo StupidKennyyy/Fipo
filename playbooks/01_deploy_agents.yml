@@ -1,0 +1,116 @@
+---
+- name: Deploy Osquery to Ubuntu and Debian
+  hosts: "workstations:vault:kiosks:iot-cam-1"
+  become: true
+  gather_facts: false
+  vars:
+    package_file: osquery_5.24.1-1.linux_amd64.deb
+  tasks:
+    - name: Check existing Osquery version
+      ansible.builtin.command: osqueryi --version
+      register: current
+      changed_when: false
+      failed_when: false
+
+    - name: Install the pinned package if needed
+      when: current.rc | default(1) != 0 or '5.24.1' not in current.stdout | default('')
+      block:
+        - name: Copy the package from the controller
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../artifacts/{{ package_file }}"
+            dest: "/tmp/{{ package_file }}"
+            mode: "0600"
+
+        - name: Install the local package
+          ansible.builtin.command:
+            argv:
+              - dpkg
+              - -i
+              - "/tmp/{{ package_file }}"
+
+    - name: Verify that Osquery returns the OS version
+      ansible.builtin.command:
+        argv: [osqueryi, --json, "SELECT name, version FROM os_version;"]
+      register: os_info
+      changed_when: false
+
+    - name: Show the OS result
+      ansible.builtin.debug:
+        msg: "{{ os_info.stdout | from_json }}"
+
+- name: Deploy Osquery to Rocky Linux
+  hosts: servers
+  become: true
+  gather_facts: false
+  vars:
+    package_file: osquery-5.24.1-1.linux.x86_64.rpm
+  tasks:
+    - name: Check existing Osquery version
+      ansible.builtin.command: osqueryi --version
+      register: current
+      changed_when: false
+      failed_when: false
+
+    - name: Install the pinned RPM if needed
+      when: (current.rc | default(1)) != 0 or '5.24.1' not in (current.stdout | default(''))
+      block:
+        - name: Copy the RPM from the controller
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../artifacts/{{ package_file }}"
+            dest: "/tmp/{{ package_file }}"
+            mode: "0600"
+        - name: Install the local RPM
+          ansible.builtin.command:
+            argv: [rpm, -Uvh, "/tmp/{{ package_file }}"]
+
+    - name: Verify the Rocky host in Osquery
+      ansible.builtin.command:
+        argv: [osqueryi, --json, "SELECT name, version FROM os_version;"]
+      register: os_info
+      changed_when: false
+
+    - name: Show the OS result
+      ansible.builtin.debug:
+        msg: "{{ os_info.stdout | from_json }}"
+
+- name: Deploy lightweight telemetry to Alpine
+  hosts: iot-sensor-1
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install the Alpine telemetry script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/fleet-telemetry
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import json
+          import platform
+          import socket
+          import subprocess
+          from pathlib import Path
+
+          os_info = platform.freedesktop_os_release()
+          packages = subprocess.check_output(["apk", "info"], text=True)
+          mem_total = next(line for line in Path("/proc/meminfo").read_text().splitlines()
+                           if line.startswith("MemTotal:"))
+          print(json.dumps({
+              "hostname": socket.gethostname(),
+              "os_name": os_info["NAME"],
+              "os_version": os_info["VERSION_ID"],
+              "kernel": platform.release(),
+              "ram_mib": int(mem_total.split()[1]) // 1024,
+              "package_count": len(packages.splitlines()),
+              "process_count": sum(p.name.isdecimal() for p in Path("/proc").iterdir()),
+          }))
+
+    - name: Verify the telemetry output
+      ansible.builtin.command: /usr/local/bin/fleet-telemetry
+      register: sensor
+      changed_when: false
+
+    - name: Show the Alpine inventory
+      ansible.builtin.debug:
+        msg: "{{ sensor.stdout | from_json }}"

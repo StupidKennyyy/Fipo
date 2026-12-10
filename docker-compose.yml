@@ -1,241 +1,183 @@
-
+name: fipo
+x-endpoint: &endpoint
+  init: true
+  depends_on:
+    hq-controller:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 22), 2).close()"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
 services:
-  # ==========================================
-  # HQ CONTROLLER
-  # ==========================================
   hq-controller:
-    image: ubuntu:24.04
+    build:
+      context: .
+      dockerfile: docker/controller.Dockerfile
     container_name: hq-controller
     hostname: hq-controller
-    environment:
-      SSH_ROLE: controller
-    ports:
-      - "8080:8080"
+    init: true
+    sysctls:
+      net.ipv4.ip_forward: '0'
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /bootstrap/id_ed25519.pub && test -s /root/.ssh/id_ed25519"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
     volumes:
-      - ./cmdb-dashboard:/var/www/html
-      - ./hosts.ini:/etc/ansible/hosts:ro
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      ansible
-      nginx
-      openssh-server
-      openssh-client
-      sshpass
-      python3 &&
-      sed -i 's/listen 80 default_server;/listen 8080 default_server;/' /etc/nginx/sites-available/default &&
-      sed -i 's/listen \[::\]:80 default_server;/listen [::]:8080 default_server;/' /etc/nginx/sites-available/default &&
-      nginx &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - .:/project:ro
+      - controller_ssh:/root/.ssh
+      - public_bootstrap:/bootstrap
     networks:
       mgmt_net:
         ipv4_address: 172.30.10.10
       corp_net:
-        ipv4_address: 172.30.20.5
+        ipv4_address: 172.30.20.10
       dmz_iot:
-        ipv4_address: 172.30.30.5
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
-
-  # ==========================================
-  # BACKUP VAULT
-  # ==========================================
+        ipv4_address: 172.30.30.10
   backup-vault:
-    image: debian:12
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: debian:12
+        VARIANT: deb
     container_name: backup-vault
     hostname: backup-vault
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - backup_data:/backups
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      openssh-server
-      openssh-client
-      rsync
-      gpg
-      borgbackup
-      python3 &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - backup-vault-hostkey:/var/lib/fleet-ssh
+      - vault_data:/var/lib/fipo-backup
     networks:
       mgmt_net:
         ipv4_address: 172.30.10.20
-
-  # ==========================================
-  # WORKSTATION - DEVELOPMENT
-  # ==========================================
   ws-dev-01:
-    image: ubuntu:24.04
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: ubuntu:24.04
+        VARIANT: deb
     container_name: ws-dev-01
     hostname: ws-dev-01
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      openssh-server
-      openssh-client
-      sudo
-      git
-      python3
-      vim
-      htop &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - ws-dev-01-hostkey:/var/lib/fleet-ssh
     networks:
       corp_net:
-        ipv4_address: 172.30.20.10
-
-  # ==========================================
-  # WORKSTATION - FINANCE
-  # ==========================================
+        ipv4_address: 172.30.20.21
   ws-fin-01:
-    image: ubuntu:24.04
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: ubuntu:24.04
+        VARIANT: deb
     container_name: ws-fin-01
     hostname: ws-fin-01
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      openssh-server
-      openssh-client
-      sudo
-      python3 &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - ws-fin-01-hostkey:/var/lib/fleet-ssh
     networks:
       corp_net:
-        ipv4_address: 172.30.20.11
-
-  # ==========================================
-  # APPLICATION SERVER
-  # ==========================================
+        ipv4_address: 172.30.20.22
   srv-app-01:
-    image: rockylinux:9
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: rockylinux:9
+        VARIANT: rpm
     container_name: srv-app-01
     hostname: srv-app-01
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "dnf install -y
-      openssh-server
-      openssh-clients
-      sudo
-      python3 &&
-      mkdir -p /var/run/sshd &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - srv-app-01-hostkey:/var/lib/fleet-ssh
     networks:
       corp_net:
-        ipv4_address: 172.30.20.20
-
-  # ==========================================
-  # LOBBY KIOSK
-  # ==========================================
+        ipv4_address: 172.30.20.23
   kiosk-lobby:
-    image: debian:12
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: debian:12
+        VARIANT: deb
     container_name: kiosk-lobby
     hostname: kiosk-lobby
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      openssh-server
-      openssh-client
-      python3 &&
-      id kioskuser >/dev/null 2>&1 || useradd -m -s /bin/bash kioskuser;
-      mkdir -p /var/run/sshd;
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - kiosk-lobby-hostkey:/var/lib/fleet-ssh
     networks:
       dmz_iot:
-        ipv4_address: 172.30.30.10
-
-  # ==========================================
-  # IOT SENSOR
-  # ==========================================
+        ipv4_address: 172.30.30.31
   iot-sensor-1:
-    image: alpine:latest
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: alpine:3.22
+        VARIANT: apk
     container_name: iot-sensor-1
     hostname: iot-sensor-1
     environment:
-      SSH_ROLE: worker
+      FLEET_ROLE: sensor
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apk add --no-cache openssh python3 &&
-      mkdir -p /var/run/sshd &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - ./scripts/check-isolation.py:/check-isolation.py:ro
+      - public_bootstrap:/bootstrap:ro
+      - iot-sensor-1-hostkey:/var/lib/fleet-ssh
     networks:
       dmz_iot:
-        ipv4_address: 172.30.30.20
-
-  # ==========================================
-  # IOT CAMERA
-  # ==========================================
+        ipv4_address: 172.30.30.32
   iot-cam-1:
-    image: debian:bookworm-slim
+    <<: *endpoint
+    build:
+      context: .
+      dockerfile: docker/endpoint.Dockerfile
+      args:
+        BASE_IMAGE: debian:12-slim
+        VARIANT: deb
     container_name: iot-cam-1
     hostname: iot-cam-1
-    environment:
-      SSH_ROLE: worker
     volumes:
-      - ./ssh/ssh-init.sh:/usr/local/bin/ssh-init.sh:ro
-      - ssh_exchange:/ssh-exchange
-    command: >
-      sh -c "apt-get update &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y
-      openssh-server
-      openssh-client
-      python3 &&
-      exec /bin/sh /usr/local/bin/ssh-init.sh"
+      - public_bootstrap:/bootstrap:ro
+      - iot-cam-1-hostkey:/var/lib/fleet-ssh
     networks:
       dmz_iot:
-        ipv4_address: 172.30.30.21
-
-# ==========================================
-# NETWORKS
-# ==========================================
+        ipv4_address: 172.30.30.33
 networks:
   mgmt_net:
     driver: bridge
+    internal: true
     ipam:
       config:
         - subnet: 172.30.10.0/24
-
   corp_net:
     driver: bridge
+    internal: true
     ipam:
       config:
         - subnet: 172.30.20.0/24
-
   dmz_iot:
     driver: bridge
+    internal: true
     ipam:
       config:
         - subnet: 172.30.30.0/24
-
-# ==========================================
-# VOLUMES
-# ==========================================
 volumes:
-  backup_data:
-  ssh_exchange:
-
+  controller_ssh:
+  public_bootstrap:
+  vault_data:
+  backup-vault-hostkey:
+  ws-dev-01-hostkey:
+  ws-fin-01-hostkey:
+  srv-app-01-hostkey:
+  kiosk-lobby-hostkey:
+  iot-sensor-1-hostkey:
+  iot-cam-1-hostkey:

@@ -1,0 +1,91 @@
+---
+- name: Enforce Fipo security policy
+  hosts: managed
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    notice: |
+      Fipo 2026: juurdepääs ainult volitatud isikutele.
+  tasks:
+    - name: Install warning banners
+      ansible.builtin.copy:
+        content: "{{ notice }}"
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [/etc/issue.net, /etc/motd]
+
+    - name: Enforce validated SSH configuration
+      ansible.builtin.copy:
+        src: ../docker/fipo-week3.sshd
+        dest: /etc/ssh/sshd_config
+        owner: root
+        group: root
+        mode: "0600"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Reload the running SSH daemon
+
+    - name: Preserve the restricted kiosk settings
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: /home/kiosk, mode: "0755"}
+        - {path: /home/kiosk/.bash_profile, mode: "0644"}
+        - {path: /home/kiosk/.bashrc, mode: "0644"}
+      when: inventory_hostname == 'kiosk-lobby'
+
+    - name: Check optional networking tools on Debian kiosks and IoT cameras
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${db:Status-Abbrev}", "{{ item }}"]
+        expand_argument_vars: false
+      loop: [telnet, inetutils-telnet, netcat-openbsd, netcat-traditional, gcc, g++]
+      register: deb_optional
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in ['kiosk-lobby', 'iot-cam-1']
+
+    - name: Remove separately installed optional tools from those nodes
+      ansible.builtin.command:
+        argv: [apt-get, "-y", "--no-download", remove, "{{ item.item }}"]
+      loop: "{{ deb_optional.results | default([]) }}"
+      when:
+        - inventory_hostname in ['kiosk-lobby', 'iot-cam-1']
+        - (item.stdout | default('')).startswith('ii')
+
+    - name: Check optional packages on Alpine
+      ansible.builtin.command:
+        argv: [apk, info, -e, "{{ item }}"]
+      loop: [netcat-openbsd, gcc, g++]
+      register: apk_optional
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname == 'iot-sensor-1'
+
+    - name: Remove separately installed optional Alpine packages
+      ansible.builtin.command:
+        argv: [apk, del, "{{ item.item }}"]
+      loop: "{{ apk_optional.results | default([]) }}"
+      when:
+        - inventory_hostname == 'iot-sensor-1'
+        - (item.rc | default(1)) == 0
+
+    - name: Apply the validated SSH configuration before checking connectivity
+      ansible.builtin.meta: flush_handlers
+
+    - name: Terminate cached Ansible connection
+      ansible.builtin.meta: reset_connection
+
+    - name: Confirm the host still accepts controller access
+      ansible.builtin.wait_for_connection:
+        timeout: 20
+
+  handlers:
+    - name: Reload the running SSH daemon
+      ansible.builtin.shell:
+        cmd: 'kill -HUP "$(cat /run/sshd/fleet.pid)"'
